@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline viewer for Vivado implementation reports.
 
-Reads existing utilization and timing summary .rpt files and renders them as terminal text, Markdown or a standalone HTML document. No Vivado, Vitis, XSDB, SSH connection or FPGA hardware is involved: only the parsers in remote_agent.py run locally.
+Reads existing utilization and timing summary .rpt files and renders them as terminal text, Markdown, a standalone HTML document or normalized JSON records. No Vivado, Vitis, XSDB, SSH connection or FPGA hardware is involved: only the parsers in remote_agent.py run locally.
 
 The numbers come from the reports themselves. Unavailable data is shown as "not found" and never replaced with defaults, estimates or reconstructed values. Only implementation utilization and timing summary reports are supported; report-format compatibility is not claimed beyond what the existing parsers recognize.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import math
 import os
 import re
@@ -60,9 +61,15 @@ def discover(paths: list[str]):
                         continue
                     if "utilization" not in name and "timing_summary" not in name:
                         continue
-                    add(os.path.join(root, name), True)
+                    full = os.path.join(root, name)
+                    if os.path.isfile(full):
+                        add(full, True)
+                    else:
+                        errors.append(f"not a regular file: {full}")
         elif os.path.isfile(path):
             add(path, False)
+        elif os.path.exists(path):
+            errors.append(f"not a regular file: {path}")
         else:
             errors.append(f"path does not exist: {path}")
     return [(paths_by_real[real], seen[real]) for real in order], errors
@@ -225,9 +232,8 @@ def render_md(records: list[dict]) -> None:
             if not rec["util"]:
                 print("Resource utilization: not found")
                 print()
-            else:
-                print("| Resource | Used | Available | Util % | Source |")
-                print("| --- | --- | --- | --- | --- |")
+            print("| Resource | Used | Available | Util % | Source |")
+            print("| --- | --- | --- | --- | --- |")
             for key, label in UTIL_ORDER:
                 row = rec["util"].get(key)
                 if row is None:
@@ -349,6 +355,7 @@ def main() -> int:
     fmt_group = ap.add_mutually_exclusive_group()
     fmt_group.add_argument("--md", action="store_true", help="Markdown output")
     fmt_group.add_argument("--html", action="store_true", help="standalone HTML output")
+    fmt_group.add_argument("--json", action="store_true", help="normalized JSON records")
     args = ap.parse_args()
 
     found, errors = discover(args.paths)
@@ -376,7 +383,10 @@ def main() -> int:
               "(*utilization*.rpt, *timing_summary*.rpt) found", file=sys.stderr)
 
     try:
-        if args.html:
+        if args.json:
+            json.dump(records, sys.stdout, ensure_ascii=False)
+            sys.stdout.write("\n")
+        elif args.html:
             render_html(records)
         elif args.md:
             render_md(records)

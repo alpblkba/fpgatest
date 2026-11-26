@@ -4,6 +4,7 @@
 Hardware-independent: creates temporary report files (including a negative-WNS timing fixture copied from test_build.py), runs the viewer as a subprocess and checks its observable output. Run: python3 test_rpt_view.py
 """
 import html
+import json
 import os
 import shutil
 import subprocess
@@ -67,6 +68,9 @@ check("FF row is present", "9002" in text and "31.26" in text, text)
 check("BRAM row is present", "28" in text and "56.00" in text and "50" in text, text)
 check("DSP row is present", "40" in text and "60.61" in text and "66" in text, text)
 check("source path is shown", "top_utilization_placed.rpt" in text, text)
+out = run("--json", UTIL_FIXTURE)
+record = json.loads(out.stdout)[0] if out.returncode == 0 else {}
+check("JSON interface preserves normalized report data", record.get("kind") == "utilization" and record.get("util", {}).get("lut", {}).get("used") == 8321 and record.get("path") == UTIL_FIXTURE, out.stderr)
 check("a fixed-width 20 character bar is rendered",
       "[" + "#" * 12 + "-" * 8 + "]" in text, text)
 
@@ -120,6 +124,10 @@ out = run(tmpfile("partial_top_utilization_placed.rpt", "garbage\n"))
 check("a standard utilization filename keeps utilization classification with unrecognizable content",
       out.returncode == 0 and "Resource utilization: not found" in out.stdout
       and "No supported report data found" not in out.stdout, out.stdout)
+out = run("--md", tmpfile("top_utilization_placed.rpt", "garbage\n"))
+check("empty utilization Markdown table retains its header",
+      out.returncode == 0 and "| Resource | Used | Available | Util % | Source |" in out.stdout
+      and "| LUT | not found |" in out.stdout, out.stdout)
 
 print("\nunsupported report types:")
 csynth = tmpfile("custom.rpt", "Vitis HLS Release\nPerformance Estimates\n")
@@ -275,6 +283,14 @@ check("html escapes markup-sensitive source paths",
       out.stdout[-500:])
 
 print("\nfilesystem handling:")
+fifo_dir = tempfile.mkdtemp()
+fifo_path = os.path.join(fifo_dir, "top_utilization_placed.rpt")
+os.mkfifo(fifo_path)
+out = subprocess.run([sys.executable, VIEWER, fifo_path], capture_output=True, text=True, timeout=3)
+check("a FIFO report is rejected before a blocking read",
+      out.returncode == 2 and "not a regular file" in out.stderr, out.stderr)
+os.unlink(fifo_path)
+os.rmdir(fifo_dir)
 out = run("/nope/does/not/exist.rpt")
 check("a nonexistent path exits 2 with a diagnostic",
       out.returncode == 2 and "does not exist" in out.stderr, out.returncode)
