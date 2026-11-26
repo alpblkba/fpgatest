@@ -1,0 +1,2 @@
+##FPGATEST##|step|program_pl|ok|-
+##FPGATEST##|test|result register|fail|expected 0x2A, observed 0x28

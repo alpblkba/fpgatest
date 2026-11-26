@@ -1,0 +1,1 @@
+{"ok":true,"events":[{"kind":"step","name":"program_pl","status":"ok","detail":"-"},{"kind":"test","name":"result register","status":"fail","detail":"expected 0x2A, observed 0x28"},{"kind":"done","name":"script","status":"ok","detail":"-"}],"manifest":{"bit":"/remote/project/top.bit","coherent":null}}

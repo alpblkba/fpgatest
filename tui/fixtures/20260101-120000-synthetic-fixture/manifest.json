@@ -1,0 +1,1 @@
+{"ok":true,"project":"/remote/project","bit":"/remote/project/top.bit","bit_source":"impl","bit_sha256":"0123456789abcdef","bit_header":{"design":"top","part":"xc7z020clg400-1","date":"2026/01/01","time":"12:00:00"},"xsa":"/remote/project/top.xsa","elf":null,"coherent":null,"warnings":["synthetic fixture"],"notes":[]}

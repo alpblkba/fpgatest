@@ -1,0 +1,1 @@
+{"ok":true,"utilization":{"lut":{"used":8321,"available":14400,"pct":57.78},"ff":{"used":9002,"available":28800,"pct":31.26},"bram":{"used":28,"available":50,"pct":56.0},"dsp":{"used":40,"available":66,"pct":60.61}},"timing":{"wns_ns":1.234},"utilization_report":"/remote/project/top_utilization_placed.rpt","timing_report":"/remote/project/top_timing_summary_routed.rpt"}
