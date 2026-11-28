@@ -754,11 +754,16 @@ Each run writes a timestamped directory on the local machine.
     uart.log         everything the board said
     reports.json     utilization, timing and per-cell figures
     metrics.json     numbers extracted from the UART
-    run.json         the whole result, machine-readable
+    run.json         remote agent result and events, machine-readable
+    result.json      lifecycle, final verdict, stages and checks
 ~/.fpgatest/logs/latest -> the most recent run
 ```
 
-Pruned to `log.keep`, default 50.
+Pruned to `log.keep`, default 50; the run being started is never pruned and counts toward the limit, so 0 keeps only it. A second run of the same project started within the same second gets `<timestamp>-<project>-2`, so two existing runs never share a directory.
+
+`run.json` is written before the local UART and visual checks run, so it is not the run's verdict. `result.json` records the lifecycle, the final PASS/FAIL the command printed, the exit status, stage outcomes and individual checks, and it is replaced atomically as the run progresses so an interrupted run keeps its last state. Its contract is in [`docs/run-result.md`](docs/run-result.md). Runs recorded before it existed have no `result.json`.
+
+The read-only offline inspector in [`tui/README.md`](tui/README.md) opens these run directories and Vivado implementation reports. Build it with `cargo build --manifest-path tui/Cargo.toml --locked`, then run `tui/target/debug/fpgatest-tui ~/.fpgatest/logs/latest` or pass `--reports PATH` for report-only inspection. Recorded remote events do not include the final local UART and visual checks; the inspector shows the verdict from `result.json` when the run recorded one.
 
 ## Troubleshooting
 
@@ -783,12 +788,13 @@ Most of these present as a silent success — something reports OK while achievi
 
 ## Test suites
 
-Three suites run with no hardware and no build machine.
+These suites run with no hardware and no build machine.
 
 ```bash
 python3 test_xvcd.py     # MPSSE and XVC bit plumbing
 python3 test_agent.py    # discovery, coherence, generated xsdb script
 python3 test_build.py    # detached build lifecycle
+python3 test_result.py   # result.json recording through cmd_run and cmd_build
 ```
 
 `test_xvcd.py` drives a software JTAG TAP model through a fake FTDI that interprets the MPSSE opcodes, checks `scan_chain` recovers exact IDCODEs at awkward shift lengths (1, 7, 9, 17, 31, 33, 100 bits), verifies 400 randomised shifts are bit-exact against a reference implementation, and covers the empty-read retry path.
@@ -796,6 +802,8 @@ python3 test_build.py    # detached build lifecycle
 `test_agent.py` builds synthetic project trees and checks that discovery picks the right files, catches a drifted bitstream and stale sources, ignores an FSBL, and emits a correctly ordered `xsdb` script. It also pins the two bugs that made a successful run poison the next one: XSA extraction byproducts must not count as stale, and the core must be reset before it is halted.
 
 `test_build.py` puts a fake `vivado` on `PATH` and exercises detached launch, log streaming without gaps or duplication, reattaching to a running build, and the programming modes. It also drives a fake Linux board and a fake u-boot over a fake serial port, covering login, command exit status, chunked file transfer with digest verification, report parsing and the metric comparisons. A few of its checks invoke `fpgatest scan` expecting no cable, so they fail while a board is attached.
+
+`test_result.py` replaces the cable, SSH session, remote agent and serial port with small fakes and drives the real `cmd_run` and `cmd_build`. It checks that `result.json` carries the same verdict and exit status the command produced, that remote success followed by a UART failure is recorded as a failure, that skipped visual checks stay distinct from passes, and that interruptions, exceptions and failed writes leave a truthful record without changing the command's behaviour.
 
 ## Files
 

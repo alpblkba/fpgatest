@@ -55,6 +55,15 @@ fn status_style(kind: &str, status: &str) -> Style {
     theme::base().fg(color)
 }
 
+fn severity_color(severity: run::Severity) -> ratatui::style::Color {
+    match severity {
+        run::Severity::Failure => theme::BAD,
+        run::Severity::Warning => theme::WARN,
+        run::Severity::Success => theme::GOOD,
+        run::Severity::Normal => theme::FG,
+    }
+}
+
 fn panel(frame: &mut Frame<'_>, app: &App, which: Panel, area: Rect, active: bool) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -236,12 +245,7 @@ fn panel(frame: &mut Frame<'_>, app: &App, which: Panel, area: Rect, active: boo
         if which == Panel::Logs
             && let Some(log) = log
         {
-            style = style.fg(match log.severity(i) {
-                run::Severity::Failure => theme::BAD,
-                run::Severity::Warning => theme::WARN,
-                run::Severity::Success => theme::GOOD,
-                run::Severity::Normal => theme::FG,
-            });
+            style = style.fg(severity_color(log.severity(i)));
         }
         if active
             && !app.query.is_empty()
@@ -323,19 +327,28 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
             theme::base().fg(theme::MUTED),
         ),
     ]);
-    let context_note = if let Some(error) = &app.report_error {
-        format!("Report load error: {}", run::safe(error))
-    } else if app.run.is_some() {
-        "Remote events only; final UART/visual verdict unavailable".into()
-    } else {
-        "Report-only inspection; no hardware run selected".into()
-    };
+    let mut context_note = Vec::new();
+    if let Some(run) = &app.run {
+        let (text, severity) = run.outcome.summary();
+        context_note.push(Span::styled(
+            text,
+            theme::base().fg(severity_color(severity)),
+        ));
+    }
+    if let Some(error) = &app.report_error {
+        let gap = if context_note.is_empty() { "" } else { "  " };
+        context_note.push(Span::styled(
+            format!("{gap}Report load error: {}", run::safe(error)),
+            theme::base().fg(theme::WARN),
+        ));
+    } else if app.run.is_none() {
+        context_note.push(Span::styled(
+            "Report-only inspection; no hardware run selected",
+            theme::base().fg(theme::WARN),
+        ));
+    }
     frame.render_widget(
-        Paragraph::new(vec![
-            header,
-            Line::from(Span::styled(context_note, theme::base().fg(theme::WARN))),
-        ])
-        .style(theme::base()),
+        Paragraph::new(vec![header, Line::from(context_note)]).style(theme::base()),
         rows[0],
     );
     let compact = area.width < 110 || area.height < 30;
@@ -459,7 +472,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     );
     app.clamp_scroll();
     if app.help {
-        let help = "Tab/Shift+Tab panel  Up/Down select or scroll  PageUp/PageDown viewport  Home/End bounds\nLeft/Right log or report  h/l horizontal  Enter inspect or load  Space focus\n/ search  n/N next/previous  f failed events  r runs  Esc close or quit  q quit  Ctrl+C quit\nRemote events do not include final UART or visual confirmation verdicts.";
+        let help = "Tab/Shift+Tab panel  Up/Down select or scroll  PageUp/PageDown viewport  Home/End bounds\nLeft/Right log or report  h/l horizontal  Enter inspect or load  Space focus\n/ search  n/N next/previous  f failed events  r runs  Esc close or quit  q quit  Ctrl+C quit\nRemote events do not include final UART or visual confirmation verdicts; the Result log source shows result.json when it was recorded.";
         let w = area.width.saturating_sub(4).min(100);
         let h = area.height.saturating_sub(4).min(8);
         let popup = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
@@ -675,21 +688,76 @@ mod tests {
         assert!(text.contains("observed"));
     }
     #[test]
+    fn header_presents_recorded_verdicts_and_unavailable_states() {
+        let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        for (fixture, text, color) in [
+            (
+                "20260102-120000-synthetic-pass",
+                "recorded verdict PASS",
+                theme::GOOD,
+            ),
+            (
+                "20260103-120000-synthetic-uart-fail",
+                "recorded verdict FAIL",
+                theme::BAD,
+            ),
+            (
+                "20260105-120000-synthetic-interrupted",
+                "aborted (interrupted)",
+                theme::WARN,
+            ),
+            (
+                "20260106-120000-synthetic-build-only",
+                "no hardware verdict",
+                theme::FG,
+            ),
+            (
+                "20260101-120000-synthetic-fixture",
+                "Remote events only",
+                theme::WARN,
+            ),
+            (
+                "20260108-120000-synthetic-unsupported-result",
+                "result.json unusable",
+                theme::WARN,
+            ),
+        ] {
+            let run = run::load_run(&fixtures.join(fixture)).unwrap();
+            for (w, h) in [(160, 48), (80, 24)] {
+                let mut app = App::new(Some(run.clone()), vec![], None, vec![]);
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                terminal.draw(|f| render(f, &mut app)).unwrap();
+                let buffer = terminal.backend().buffer();
+                let row = (0..w).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
+                assert!(row.contains(text), "{fixture}: {row}");
+                assert_eq!(buffer[(0, 1)].fg, color, "{fixture}");
+                if color != theme::GOOD {
+                    assert!(!row.contains("PASS"), "{fixture}: {row}");
+                    assert!((0..w).all(|x| buffer[(x, 1)].fg != theme::GOOD));
+                }
+            }
+        }
+    }
+    #[test]
     fn write_visual_evidence_when_requested() {
         let Some(directory) = std::env::var_os("FPGATEST_TUI_EVIDENCE_DIR") else {
             return;
         };
         let directory = std::path::PathBuf::from(directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let mut run = run::load_run(
-            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("fixtures/20260101-120000-synthetic-fixture"),
-        )
-        .unwrap();
-        run.path = std::path::PathBuf::from("tui/fixtures/20260101-120000-synthetic-fixture");
-        for log in &mut run.logs {
-            log.path = run.path.join(log.path.file_name().unwrap());
-        }
+        let load = |fixture: &str| {
+            let mut run = run::load_run(
+                &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("fixtures")
+                    .join(fixture),
+            )
+            .unwrap();
+            run.path = std::path::PathBuf::from("tui/fixtures").join(fixture);
+            for log in &mut run.logs {
+                log.path = run.path.join(log.path.file_name().unwrap());
+            }
+            run
+        };
         let mut reports = run::load_reports(
             &[std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../examples/reports/synthetic")],
@@ -706,11 +774,40 @@ mod tests {
                     .to_string_lossy()
             );
         }
-        for (name, width, height, panel_name, focused) in [
-            ("desktop", 160, 48, Panel::Events, false),
-            ("focused-log", 80, 24, Panel::Logs, true),
-            ("run-browser", 100, 24, Panel::Runs, false),
+        let legacy = "20260101-120000-synthetic-fixture";
+        for (name, fixture, width, height, panel_name, focused, result_source) in [
+            ("desktop", legacy, 160, 48, Panel::Events, false, false),
+            ("focused-log", legacy, 80, 24, Panel::Logs, true, false),
+            ("run-browser", legacy, 100, 24, Panel::Runs, false, false),
+            (
+                "result-pass",
+                "20260102-120000-synthetic-pass",
+                160,
+                48,
+                Panel::Logs,
+                false,
+                true,
+            ),
+            (
+                "result-fail",
+                "20260103-120000-synthetic-uart-fail",
+                160,
+                48,
+                Panel::Logs,
+                false,
+                true,
+            ),
+            (
+                "result-interrupted",
+                "20260105-120000-synthetic-interrupted",
+                80,
+                24,
+                Panel::Logs,
+                true,
+                true,
+            ),
         ] {
+            let run = load(fixture);
             let mut app = App::new(
                 Some(run.clone()),
                 reports.clone(),
@@ -719,6 +816,9 @@ mod tests {
             );
             app.panel = panel_name;
             app.focused = focused;
+            if result_source {
+                app.log_index = run.logs.len() - 1;
+            }
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
             let buffer = terminal.backend().buffer();

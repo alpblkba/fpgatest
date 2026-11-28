@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "operation": "run",
+  "run_id": "20260105-120000-synthetic-interrupted",
+  "lifecycle": "aborted",
+  "verdict": "unavailable",
+  "exit_code": 130,
+  "counts": null,
+  "stages": [
+    {
+      "id": "jtag_chain",
+      "status": "ok",
+      "detail": "1 device(s)"
+    },
+    {
+      "id": "uart_capture",
+      "status": "ok",
+      "detail": "/dev/synthetic-uart"
+    },
+    {
+      "id": "build",
+      "status": "skipped",
+      "detail": "not needed"
+    },
+    {
+      "id": "discovery",
+      "status": "ok",
+      "detail": ""
+    },
+    {
+      "id": "coherence",
+      "status": "ok",
+      "detail": ""
+    },
+    {
+      "id": "remote_execution",
+      "status": "ok",
+      "detail": ""
+    },
+    {
+      "id": "remote.program_pl",
+      "status": "ok",
+      "detail": ""
+    }
+  ],
+  "checks": [
+    {
+      "source": "register",
+      "name": "result register",
+      "status": "pass",
+      "detail": "0x0000002A"
+    }
+  ],
+  "artifacts": [
+    "manifest.json",
+    "run.json"
+  ],
+  "abort_reason": "interrupted"
+}

@@ -116,6 +116,14 @@ impl Log {
         let Some(line) = self.content(display_index) else {
             return Severity::Normal;
         };
+        if self.name == "Result" {
+            return match line.split(' ').next() {
+                Some("PASS" | "OK") => Severity::Success,
+                Some("FAIL" | "FAILED") => Severity::Failure,
+                Some("SKIPPED") => Severity::Warning,
+                _ => Severity::Normal,
+            };
+        }
         if let Some(marker) = line.strip_prefix("##FPGATEST##|") {
             let parts: Vec<_> = marker.split('|').collect();
             if parts.len() >= 3 {
@@ -159,6 +167,289 @@ impl Log {
     }
 }
 
+pub const RESULT_SCHEMA: u64 = 1;
+
+/// The run outcome fpgatest recorded in `result.json`, documented in docs/run-result.md.
+#[derive(Clone)]
+pub enum Outcome {
+    /// No `result.json`: a run recorded before the file existed, so only remote events are known.
+    Missing,
+    /// `result.json` exists but is malformed or uses an unsupported schema version.
+    Unusable(String),
+    Recorded(Map<String, Value>),
+}
+impl Outcome {
+    fn text(&self, key: &str) -> &str {
+        match self {
+            Outcome::Recorded(doc) => doc.get(key).and_then(Value::as_str).unwrap_or(""),
+            _ => "",
+        }
+    }
+    fn entries(&self, key: &str) -> Vec<&Map<String, Value>> {
+        match self {
+            Outcome::Recorded(doc) => doc
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_object).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+    /// One status line. Success and failure severities are used only for a completed run whose verdict was recorded as pass or fail.
+    pub fn summary(&self) -> (String, Severity) {
+        let doc = match self {
+            Outcome::Missing => {
+                return (
+                    "Remote events only; final UART/visual verdict unavailable".into(),
+                    Severity::Warning,
+                );
+            }
+            Outcome::Unusable(_) => {
+                return (
+                    "result.json unusable; remote events only, final verdict unavailable".into(),
+                    Severity::Warning,
+                );
+            }
+            Outcome::Recorded(doc) => doc,
+        };
+        let (state, severity) = match (self.text("lifecycle"), self.text("verdict")) {
+            ("completed", "pass") => ("recorded verdict PASS".into(), Severity::Success),
+            ("completed", "fail") => ("recorded verdict FAIL".into(), Severity::Failure),
+            ("completed", _) => (
+                "completed; no hardware verdict recorded".into(),
+                Severity::Normal,
+            ),
+            ("running", _) => (
+                "record still marked running; no final outcome recorded".into(),
+                Severity::Warning,
+            ),
+            ("aborted", _) => (
+                format!(
+                    "aborted ({}); no final verdict",
+                    value(doc.get("abort_reason"))
+                ),
+                Severity::Warning,
+            ),
+            (other, _) => (
+                format!("lifecycle {}; no final verdict", value(Some(&other.into()))),
+                Severity::Warning,
+            ),
+        };
+        let mut line = format!(
+            "{}: {state}  exit {}",
+            value(doc.get("operation")),
+            value(doc.get("exit_code"))
+        );
+        if let Some(counts) = doc.get("counts").and_then(Value::as_object) {
+            line += &format!(
+                "  {} passed, {} failed",
+                value(counts.get("passed")),
+                value(counts.get("failed"))
+            );
+        }
+        let checks = self.entries("checks");
+        if !checks.is_empty() {
+            let count = |s: &str| {
+                checks
+                    .iter()
+                    .filter(|c| c.get("status") == Some(&s.into()))
+                    .count()
+            };
+            line += &format!(
+                "  checks {} pass, {} fail, {} skipped",
+                count("pass"),
+                count("fail"),
+                count("skipped")
+            );
+        }
+        let failed: Vec<_> = self
+            .entries("stages")
+            .iter()
+            .filter(|s| s.get("status") == Some(&"failed".into()))
+            .map(|s| value(s.get("id")))
+            .collect();
+        if !failed.is_empty() {
+            line += &format!("  failed stages: {}", failed.join(", "));
+        }
+        (line, severity)
+    }
+    /// The Result log source: the recorded stages and checks, one per line, led by their status.
+    fn log(&self, path: PathBuf) -> Log {
+        let mut lines = Vec::new();
+        let note = match self {
+            Outcome::Missing => {
+                "unavailable: no result.json; final verdict was not recorded".into()
+            }
+            Outcome::Unusable(e) => format!("unusable: {}", safe(e)),
+            Outcome::Recorded(doc) => {
+                lines.push(self.summary().0);
+                for key in ["lifecycle", "verdict", "exit_code", "abort_reason", "error"] {
+                    if let Some(v) = doc.get(key) {
+                        lines.push(format!("{key}: {}", value(Some(v))));
+                    }
+                }
+                lines.push("stages:".into());
+                for s in self.entries("stages") {
+                    lines.push(format!(
+                        "{:<8} {}  {}",
+                        value(s.get("status")).to_uppercase(),
+                        value(s.get("id")),
+                        value(s.get("detail"))
+                    ));
+                }
+                lines.push("checks:".into());
+                for c in self.entries("checks") {
+                    lines.push(format!(
+                        "{:<8} {}  {}  {}",
+                        value(c.get("status")).to_uppercase(),
+                        value(c.get("source")),
+                        value(c.get("name")),
+                        value(c.get("detail"))
+                    ));
+                }
+                if let Some(Value::Array(items)) = doc.get("artifacts") {
+                    let names: Vec<_> = items.iter().map(|v| value(Some(v))).collect();
+                    lines.push(format!("artifacts: {}", names.join(", ")));
+                }
+                "summary derived from result.json".into()
+            }
+        };
+        Log {
+            name: "Result".into(),
+            path,
+            lines,
+            note,
+        }
+    }
+}
+
+fn one_of<'a>(doc: &'a Map<String, Value>, key: &str, allowed: &[&str]) -> Result<&'a str, String> {
+    match doc.get(key).and_then(Value::as_str) {
+        Some(v) if allowed.is_empty() || allowed.contains(&v) => Ok(v),
+        Some(v) => Err(format!(
+            "{key} {} is not one of {}",
+            safe(v),
+            allowed.join(", ")
+        )),
+        None => Err(format!("{key} missing or not a string")),
+    }
+}
+
+/// Checks a schema 1 record against docs/run-result.md: field types, documented values, entry structure, and the lifecycle, verdict, exit status and counter combinations the engine can produce. It does not re-evaluate any check.
+fn validate(doc: &Map<String, Value>) -> Result<(), String> {
+    let operation = one_of(doc, "operation", &["run", "build"])?;
+    one_of(doc, "run_id", &[])?;
+    let lifecycle = one_of(doc, "lifecycle", &["running", "completed", "aborted"])?;
+    let verdict = one_of(doc, "verdict", &["pass", "fail", "unavailable"])?;
+    let exit = match doc.get("exit_code") {
+        Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or("exit_code is not an integer or null")?),
+        None => return Err("exit_code missing".into()),
+    };
+    let failed = match doc.get("counts") {
+        Some(Value::Null) => None,
+        Some(Value::Object(c)) => {
+            let n = |k: &str| {
+                c.get(k)
+                    .and_then(Value::as_u64)
+                    .ok_or(format!("counts.{k} missing or not a non-negative integer"))
+            };
+            n("passed")?;
+            Some(n("failed")?)
+        }
+        _ => return Err("counts missing or not an object or null".into()),
+    };
+    for (key, fields) in [
+        (
+            "stages",
+            &[
+                ("id", &[][..]),
+                ("status", &["ok", "failed", "skipped"][..]),
+                ("detail", &[][..]),
+            ][..],
+        ),
+        (
+            "checks",
+            &[
+                ("source", &[][..]),
+                ("name", &[][..]),
+                ("status", &["pass", "fail", "skipped"][..]),
+                ("detail", &[][..]),
+            ][..],
+        ),
+    ] {
+        let items = doc
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or(format!("{key} missing or not an array"))?;
+        for (i, item) in items.iter().enumerate() {
+            let entry = item
+                .as_object()
+                .ok_or(format!("{key} entry {} is not an object", i + 1))?;
+            for (field, allowed) in fields {
+                one_of(entry, field, allowed).map_err(|e| format!("{key} entry {}: {e}", i + 1))?;
+            }
+        }
+    }
+    if !doc
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().all(Value::is_string))
+    {
+        return Err("artifacts missing or not an array of names".into());
+    }
+    if doc.get("error").is_some_and(|v| !v.is_string()) {
+        return Err("error is not a string".into());
+    }
+    let reason = match (lifecycle, doc.get("abort_reason")) {
+        ("aborted", _) => Some(one_of(
+            doc,
+            "abort_reason",
+            &["interrupted", "early_exit", "exception"],
+        )?),
+        (_, Some(_)) => return Err("abort_reason is only valid on an aborted record".into()),
+        _ => None,
+    };
+    // Only combinations RunResult can write. A verdict needs a completed run whose exit status and failure counter agree with it; everything else carries no verdict and no counters.
+    let consistent = match (operation, lifecycle, verdict, exit, failed, reason) {
+        ("run", "completed", "pass", Some(0), Some(0), _) => true,
+        ("run", "completed", "fail", Some(1), Some(f), _) => f > 0,
+        ("build", "completed", "unavailable", Some(0 | 1), None, _) => true,
+        (_, "running", "unavailable", None, None, _) => true,
+        (_, "aborted", "unavailable", None, None, Some("exception")) => true,
+        (_, "aborted", "unavailable", Some(130), None, Some("interrupted")) => true,
+        (_, "aborted", "unavailable", Some(e), None, Some("early_exit")) => e != 0 && e != 130,
+        _ => false,
+    };
+    if !consistent {
+        return Err(format!(
+            "operation {operation}, lifecycle {lifecycle}, verdict {verdict}, exit_code {} and counts are inconsistent",
+            value(doc.get("exit_code"))
+        ));
+    }
+    Ok(())
+}
+
+fn load_outcome(path: &Path) -> Outcome {
+    if fs::symlink_metadata(path).is_err() {
+        return Outcome::Missing;
+    }
+    match json_file(path) {
+        Err(e) => Outcome::Unusable(e),
+        Ok(Value::Object(doc)) => match doc.get("schema_version").and_then(Value::as_u64) {
+            Some(RESULT_SCHEMA) => match validate(&doc) {
+                Ok(()) => Outcome::Recorded(doc),
+                Err(e) => Outcome::Unusable(format!("invalid schema 1 record: {e}")),
+            },
+            Some(v) => Outcome::Unusable(format!(
+                "unsupported schema_version {v}; this reader supports {RESULT_SCHEMA}"
+            )),
+            None => Outcome::Unusable("schema_version missing or not an integer".into()),
+        },
+        Ok(_) => Outcome::Unusable("result.json is not an object".into()),
+    }
+}
+
 #[derive(Clone)]
 pub struct Run {
     pub path: PathBuf,
@@ -167,6 +458,7 @@ pub struct Run {
     pub metrics: Value,
     pub logs: Vec<Log>,
     pub notes: Vec<String>,
+    pub outcome: Outcome,
 }
 
 fn json_file(path: &Path) -> Result<Value, String> {
@@ -322,10 +614,12 @@ pub fn load_run(path: &Path) -> Result<Run, String> {
             Value::Null
         }
     };
-    let logs = LOG_NAMES
+    let mut logs: Vec<Log> = LOG_NAMES
         .iter()
         .map(|(name, file)| load_log(path.join(file), name))
         .collect();
+    let outcome = load_outcome(&path.join("result.json"));
+    logs.push(outcome.log(path.join("result.json")));
     Ok(Run {
         path,
         events,
@@ -333,6 +627,7 @@ pub fn load_run(path: &Path) -> Result<Run, String> {
         metrics,
         logs,
         notes,
+        outcome,
     })
 }
 
@@ -624,6 +919,169 @@ mod tests {
         assert_eq!(reports.len(), 2);
         assert_eq!(reports[0].origin, "recorded reports.json");
         assert_eq!(reports[1].wns, Some(1.234));
+    }
+    #[test]
+    fn recorded_results_keep_lifecycle_and_verdict_apart() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let load = |name: &str| load_run(&fixtures.join(name)).unwrap();
+        let pass = load("20260102-120000-synthetic-pass");
+        assert!(matches!(pass.outcome, Outcome::Recorded(_)));
+        assert_eq!(pass.outcome.summary().1, Severity::Success);
+        let fail = load("20260103-120000-synthetic-uart-fail");
+        let (text, severity) = fail.outcome.summary();
+        assert_eq!(severity, Severity::Failure);
+        assert!(text.contains("1 passed, 1 failed") && text.contains("checks 1 pass, 1 fail"));
+        // Every remote event passed; only the local UART check failed.
+        assert!(fail.events.iter().all(|e| !e.failed()));
+        let result = fail.logs.last().unwrap();
+        assert_eq!(result.name, "Result");
+        let uart = (1..=result.lines.len())
+            .find(|&i| result.content(i).unwrap().contains("banner"))
+            .unwrap();
+        assert_eq!(result.severity(uart), Severity::Failure);
+        let skipped = load("20260104-120000-synthetic-visual-skipped");
+        assert_eq!(skipped.outcome.summary().1, Severity::Success);
+        assert!(skipped.outcome.summary().0.contains("1 skipped"));
+        let aborted = load("20260105-120000-synthetic-interrupted");
+        let (text, severity) = aborted.outcome.summary();
+        assert_eq!(severity, Severity::Warning);
+        assert!(
+            text.contains("aborted (interrupted); no final verdict") && text.contains("exit 130")
+        );
+        let build = load("20260106-120000-synthetic-build-only");
+        assert_eq!(build.outcome.summary().1, Severity::Normal);
+        let legacy = load("20260101-120000-synthetic-fixture");
+        assert!(matches!(legacy.outcome, Outcome::Missing));
+        assert!(legacy.logs.last().unwrap().note.contains("no result.json"));
+    }
+    #[test]
+    fn unusable_or_running_result_never_yields_a_verdict() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let malformed =
+            load_run(&fixtures.join("20260107-120000-synthetic-malformed-result")).unwrap();
+        assert!(matches!(malformed.outcome, Outcome::Unusable(_)));
+        assert_eq!(malformed.events.len(), 3);
+        assert_eq!(malformed.manifest["ok"], true);
+        let unsupported =
+            load_run(&fixtures.join("20260108-120000-synthetic-unsupported-result")).unwrap();
+        match &unsupported.outcome {
+            Outcome::Unusable(e) => assert!(e.contains("unsupported schema_version 2")),
+            _ => panic!("schema 2 must not be read as schema 1"),
+        }
+        assert_eq!(unsupported.outcome.summary().1, Severity::Warning);
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.0.join("result.json"),
+            r#"{"schema_version":1,"operation":"run","run_id":"r","lifecycle":"running","verdict":"unavailable","exit_code":null,"counts":null,"stages":[{"id":"x\u001b[31m","status":"failed","detail":""}],"checks":[],"artifacts":[]}"#,
+        )
+        .unwrap();
+        let running = load_run(&scratch.0).unwrap();
+        let (text, severity) = running.outcome.summary();
+        assert_eq!(severity, Severity::Warning);
+        assert!(text.contains("no final outcome recorded") && !text.contains("PASS"));
+        assert!(text.contains("failed stages: x<ESC>[31m"));
+        fs::write(scratch.0.join("result.json"), "[]").unwrap();
+        assert!(matches!(
+            load_run(&scratch.0).unwrap().outcome,
+            Outcome::Unusable(_)
+        ));
+    }
+    #[test]
+    fn schema_invalid_or_contradictory_records_never_yield_a_verdict() {
+        use serde_json::json;
+        let scratch = Scratch::new();
+        fs::write(
+            scratch.0.join("run.json"),
+            r#"{"events":[{"kind":"test","status":"pass"}]}"#,
+        )
+        .unwrap();
+        let valid = json!({"schema_version":1,"operation":"run","run_id":"r","lifecycle":"completed",
+            "verdict":"pass","exit_code":0,"counts":{"passed":1,"failed":0},
+            "stages":[{"id":"remote_execution","status":"ok","detail":"","extra":1}],
+            "checks":[{"source":"uart","name":"n","status":"pass","detail":""}],
+            "artifacts":["run.json"],"future_field":true});
+        let load = |doc: &Value| {
+            fs::write(scratch.0.join("result.json"), doc.to_string()).unwrap();
+            load_run(&scratch.0).unwrap()
+        };
+        assert!(
+            matches!(load(&valid).outcome, Outcome::Recorded(_)),
+            "unknown fields stay acceptable"
+        );
+        let cases: &[(&str, Value)] = &[
+            ("operation missing", json!({"operation": null})),
+            ("lifecycle", json!({"lifecycle": "done"})),
+            ("verdict", json!({"verdict": true})),
+            ("exit_code", json!({"exit_code": "0"})),
+            ("counts.failed", json!({"counts": {"passed": 1}})),
+            ("stages missing", json!({"stages": null})),
+            (
+                "stages entry 1: status",
+                json!({"stages": [{"id": "x", "status": "pass", "detail": ""}]}),
+            ),
+            (
+                "checks entry 1: name",
+                json!({"checks": [{"source": "uart", "status": "pass", "detail": ""}]}),
+            ),
+            ("artifacts", json!({"artifacts": [1]})),
+            (
+                "inconsistent",
+                json!({"operation": "build", "counts": null}),
+            ),
+            (
+                "inconsistent",
+                json!({"lifecycle": "aborted", "abort_reason": "interrupted", "exit_code": 130}),
+            ),
+            (
+                "abort_reason",
+                json!({"lifecycle": "aborted", "verdict": "unavailable", "counts": null, "exit_code": 2}),
+            ),
+            (
+                "abort_reason is only valid",
+                json!({"abort_reason": "early_exit"}),
+            ),
+            (
+                "inconsistent",
+                json!({"lifecycle": "running", "exit_code": null, "counts": null}),
+            ),
+            ("inconsistent", json!({"exit_code": 1})),
+            (
+                "inconsistent",
+                json!({"counts": {"passed": 1, "failed": 1}}),
+            ),
+            ("inconsistent", json!({"verdict": "fail", "exit_code": 1})),
+            (
+                "inconsistent",
+                json!({"verdict": "unavailable", "exit_code": 0}),
+            ),
+        ];
+        for (expected, patch) in cases {
+            let mut doc = valid.clone();
+            for (k, v) in patch.as_object().unwrap() {
+                if v.is_null() && ["operation", "stages"].contains(&k.as_str()) {
+                    doc.as_object_mut().unwrap().remove(k);
+                } else {
+                    doc[k] = v.clone();
+                }
+            }
+            let run = load(&doc);
+            match &run.outcome {
+                Outcome::Unusable(e) => {
+                    assert!(
+                        e.starts_with("invalid schema 1 record") && e.contains(expected),
+                        "{patch}: {e}"
+                    )
+                }
+                _ => panic!("{patch} was accepted"),
+            }
+            assert_eq!(run.outcome.summary().1, Severity::Warning, "{patch}");
+            assert_eq!(run.events.len(), 1, "run.json stays inspectable");
+        }
+        let unsupported = json!({"schema_version": 2, "operation": "build", "lifecycle": "completed", "verdict": "pass"});
+        match load(&unsupported).outcome {
+            Outcome::Unusable(e) => assert!(e.starts_with("unsupported schema_version 2")),
+            _ => panic!("schema 2 accepted"),
+        }
     }
     #[test]
     fn partial_run_and_bounded_log_are_inspectable() {

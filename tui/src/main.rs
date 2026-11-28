@@ -127,6 +127,10 @@ fn print_plain(app: &App, selected_log: Option<&run::Log>) {
     if let Some(run) = &app.run {
         println!("Run: {}", run::safe(&run.path.display().to_string()));
         println!("Remote result is not a complete validation verdict.");
+        println!("Result: {}", run.outcome.summary().0);
+        if let run::Outcome::Unusable(e) = &run.outcome {
+            println!("Notice: result.json unusable: {}", run::safe(e));
+        }
         for note in &run.notes {
             println!("Notice: {}", run::safe(note));
         }

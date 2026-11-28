@@ -73,6 +73,47 @@ fn plain_run_and_report_modes() {
 }
 
 #[test]
+fn plain_output_carries_recorded_result() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    for (fixture, expected) in [
+        (
+            "20260102-120000-synthetic-pass",
+            "Result: run: recorded verdict PASS  exit 0  2 passed, 0 failed",
+        ),
+        (
+            "20260103-120000-synthetic-uart-fail",
+            "Result: run: recorded verdict FAIL  exit 1  1 passed, 1 failed",
+        ),
+        (
+            "20260105-120000-synthetic-interrupted",
+            "Result: run: aborted (interrupted); no final verdict  exit 130",
+        ),
+        (
+            "20260101-120000-synthetic-fixture",
+            "Result: Remote events only; final UART/visual verdict unavailable",
+        ),
+        (
+            "20260108-120000-synthetic-unsupported-result",
+            "Notice: result.json unusable: unsupported schema_version 2",
+        ),
+    ] {
+        let out = binary().arg(fixtures.join(fixture)).output().unwrap();
+        assert!(out.status.success(), "{fixture}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(expected), "{fixture}:\n{text}");
+        assert!(text.contains("Remote result is not a complete validation verdict."));
+    }
+    let out = binary()
+        .args(["--plain-log", "Result"])
+        .arg(fixtures.join("20260103-120000-synthetic-uart-fail"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("FAIL     uart  banner  never saw /RESULT: PASS/ in 0s"));
+    assert!(text.contains("PASS     register  result register  0x0000002A"));
+}
+
+#[test]
 fn paths_errors_and_latest_symlink() {
     let scratch = Scratch::new();
     let root = scratch.0.join("runs with ünicode");

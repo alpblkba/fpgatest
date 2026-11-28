@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "events": [
+    {
+      "kind": "step",
+      "name": "program_pl",
+      "status": "ok",
+      "detail": "-"
+    },
+    {
+      "kind": "test",
+      "name": "result register",
+      "status": "pass",
+      "detail": "0x0000002A"
+    },
+    {
+      "kind": "done",
+      "name": "script",
+      "status": "ok",
+      "detail": "-"
+    }
+  ]
+}

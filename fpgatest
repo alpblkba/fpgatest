@@ -21,7 +21,9 @@ bitstream itself never leaves the server it was built on.
 from __future__ import annotations
 
 import argparse
+import base64
 import glob
+import hashlib
 import json
 import os
 import re
@@ -125,11 +127,28 @@ DEFAULTS = {
               "vector_bytes": 2048},
     "uart": {"enabled": True, "baud": 115200, "port": "", "settle_s": 1.0},
     "hw": {"base": "0x0"},
+    # Vitis HLS C-synthesis report. The HLS project is a separate tree from the
+    # Vivado one, so this cannot be discovered from [remote].project -- give the
+    # report, or a directory containing one.
+    "hls": {"report": ""},
     "run": {"mode": "auto", "settle_ms": 1500, "timeout_s": 900},
     "build": {"enabled": True, "tcl_script": "", "xpr": "", "jobs": 0,
               "simulation": False, "simulation_fatal": False,
               "export_xsa": "", "poll_s": 3},
     "log": {"dir": "~/.fpgatest/logs", "keep": 50},
+    # How the design reaches the board, and how it is executed once there.
+    #
+    #   jtag   the PL is configured over JTAG and driven register by register
+    #          from the host with the CPU halted (Vivado .bit / HLS IP flow).
+    #   linux  the board boots Linux from SD and configures the PL itself --
+    #          XRT from an xclbin, u-boot from a .bit, it does not matter which.
+    #          fpgatest drives the serial console: deploy, run, read stdout.
+    #
+    # The distinction is not the toolchain that produced the artifacts, it is
+    # who configures the fabric and who runs the code.
+    "target": {"kind": "jtag", "prompt": r"root@[^ ]*[#$] ", "login": "",
+               "password": "", "boot_timeout_s": 120, "workdir": "/home/root",
+               "command": "", "run_timeout_s": 300},
 }
 
 
@@ -162,12 +181,17 @@ def load_config(explicit: str | None) -> tuple[dict, str | None]:
                 break
     cfg = {k: dict(v) for k, v in DEFAULTS.items()}
     cfg["tests"] = []
+    cfg["setup"] = []
+    cfg["preflight"] = []
+    cfg["deploy"] = []
     if path:
         with open(path, "rb") as fh:
             loaded = _toml_load(fh)
         for section, values in loaded.items():
             if section == "test":
                 cfg["tests"] = values if isinstance(values, list) else [values]
+            elif section in ("setup", "preflight", "deploy"):
+                cfg[section] = values if isinstance(values, list) else [values]
             elif isinstance(values, dict):
                 cfg.setdefault(section, {}).update(values)
             else:
@@ -225,6 +249,318 @@ class Ssh:
         return int(match.group())
 
 
+def format_hls(real: dict, est: dict, available: dict) -> list:
+    """Per-variant cost, in the same shape as the whole-design `resources`
+    block so the two read against each other.
+
+    Resources come from the post-place-and-route hierarchical report when it is
+    available -- those are what the device actually holds, not a projection.
+    Latency cannot: nothing in the fabric counts its own cycles, and this
+    design has no counter, so the cycle figure is necessarily the synthesis
+    estimate and is labelled as one. Mixing the two silently would be the
+    worst of both.
+    """
+    lines = []
+    src = real or est
+    for key, label in (("lut", "LUT"), ("ff", "FF"),
+                       ("bram", "BRAM"), ("dsp", "DSP")):
+        used = src.get(key)
+        if used is None:
+            continue
+        have = (available.get(key) or {}).get("available")
+        if have:
+            lines.append(f"{label:<5}{used:>7} / {have:<7}{used / have * 100:>6.2f}%")
+        else:
+            lines.append(f"{label:<5}{used:>7}")
+    lo, hi = est.get("latency_min"), est.get("latency_max")
+    if lo is not None:
+        cycles = f"{lo}" if lo == hi else f"{lo}-{hi}"
+        absolute = est.get("latency_abs")
+        lines.append(f"latency {cycles} cycles"
+                     + (f"  ({absolute})" if absolute else "")
+                     + "   [HLS estimate: the fabric has no cycle counter]")
+    return lines
+
+
+def annotate_hls(tests: list, reports: dict) -> list:
+    """Turn each test's `hls = "<cell>"` into a printable block.
+
+    Resolved here, before the spec is handed to the agent, so the figures
+    travel with the test and come back in the right place in the stream. Doing
+    the lookup afterwards on this side would print every annotation in a block
+    at the end, detached from the test it describes.
+
+    A name that matches nothing becomes a loud note rather than silence: a
+    missing figure must look missing, not look like a cell with no cost.
+    """
+    est_mods = (reports.get("csynth") or {}).get("modules") or {}
+    real_mods = reports.get("hierarchy") or {}
+    available = reports.get("utilization") or {}
+    out = []
+    for t in tests:
+        want = t.get("hls")
+        if not want:
+            out.append(t)
+            continue
+        real = [v for k, v in real_mods.items() if want.lower() in k.lower()]
+        est = [v for k, v in est_mods.items() if want.lower() in k.lower()]
+        if len(real) > 1 or (not real and len(est) > 1):
+            names = sorted(k for k in {**real_mods, **est_mods}
+                           if want.lower() in k.lower())
+            lines = [f"figures ambiguous: {want!r} matches " + ", ".join(names)]
+        elif not real and not est:
+            lines = [f"figures unavailable: nothing matching {want!r}"
+                     + (f" among {len(real_mods) or len(est_mods)} cells"
+                        if (real_mods or est_mods)
+                        else " (no reports available)")]
+        else:
+            header = ("this variant, after place and route:" if real
+                      else "this variant, from C synthesis (no routed report):")
+            lines = [header] + format_hls(real[0] if real else {},
+                                          est[0] if est else {}, available)
+        t = dict(t)
+        t["notes"] = list(t.get("notes") or []) + lines
+        out.append(t)
+    return out
+
+
+def evaluate_tests(tests: list, uart, build_reports: dict,
+                   settle_s: float = 1.0,
+                   no_confirm: bool = False,
+                   checks: list | None = None) -> tuple[int, int, dict]:
+    """Run every host-side assertion phase. Returns (passed, failed, metrics).
+
+    Shared by both targets: what a test asserts does not depend on whether the
+    design arrived over JTAG or was loaded by the board itself.
+
+    Each verdict is appended to `checks` at the moment it is counted, so the recorded entries and the returned counters come from the same decision.
+    """
+    uart_tests = [t for t in tests if t.get("uart_expect") or t.get("uart_reject")]
+    metric_tests = [t for t in tests if t.get("uart_extract")]
+    compare_tests = [t for t in tests if t.get("compare")]
+    resource_tests = [t for t in tests if t.get("utilization") or t.get("timing")]
+    confirm_tests = [t for t in tests if t.get("confirm")]
+    passed = failed = 0
+    metrics: dict[str, float] = {}
+    checks = [] if checks is None else checks
+
+    def judge(good: bool, source: str, name: str, detail: str = "") -> None:
+        nonlocal passed, failed
+        (ok if good else bad)(f"{name}  {detail}" if detail else name)
+        passed += good
+        failed += not good
+        checks.append({"source": source, "name": name,
+                       "status": "pass" if good else "fail", "detail": detail})
+
+    def skip(source: str, name: str, detail: str) -> None:
+        checks.append({"source": source, "name": name, "status": "skipped",
+                       "detail": detail})
+
+    if uart_tests and uart:
+        hdr("uart assertions")
+        time.sleep(settle_s)
+        for t in uart_tests:
+            pattern = t.get("uart_expect") or t["uart_reject"]
+            name = t.get("name", pattern)
+            timeout = float(t.get("timeout_s", 10))
+            seen = uart.wait_for(pattern, timeout)
+            if t.get("uart_expect"):
+                judge(seen, "uart", name, f"matched /{pattern}/" if seen
+                      else f"never saw /{pattern}/ in {timeout:g}s")
+            else:
+                judge(not seen, "uart", name, f"saw forbidden /{pattern}/"
+                      if seen else f"/{pattern}/ absent")
+    elif uart_tests:
+        hdr("uart assertions")
+        for t in uart_tests:
+            judge(False, "uart", t.get("name", "uart test"),
+                  "no UART capture, cannot check")
+
+    # An accelerator is only interesting relative to what it replaced, so the
+    # useful assertion is almost never "this number is small" but "this number
+    # beats that one". Extraction and comparison are therefore separate: the
+    # run pulls named quantities out of whatever the board printed, and the
+    # comparisons are expressed against those names.
+    if metric_tests:
+        hdr("measurements")
+        for t in metric_tests:
+            pattern = t["uart_extract"]
+            name = t.get("name", pattern)
+            key = t.get("metric") or name
+            if not uart:
+                judge(False, "measurement", name, "no UART capture, cannot measure")
+                continue
+            raw = uart.extract(pattern, float(t.get("timeout_s", 10)))
+            if raw is None:
+                judge(False, "measurement", name, f"never saw /{pattern}/")
+                continue
+            try:
+                value = float(raw)
+            except ValueError:
+                judge(False, "measurement", name,
+                      f"captured {raw!r}, which is not a number")
+                continue
+            metrics[key] = value
+            hi, lo = t.get("max"), t.get("min")
+            if hi is not None and value > float(hi):
+                judge(False, "measurement", name,
+                      f"{key} = {value:g} exceeds max {float(hi):g}")
+            elif lo is not None and value < float(lo):
+                judge(False, "measurement", name,
+                      f"{key} = {value:g} below min {float(lo):g}")
+            else:
+                judge(True, "measurement", name, f"{key} = {value:g}")
+
+    if resource_tests:
+        hdr("resource budgets")
+        for t in resource_tests:
+            name = t.get("name", "budget")
+            for good, detail in evaluate_resources(t, build_reports):
+                judge(good, "resource", name, detail)
+
+    if compare_tests:
+        hdr("comparisons")
+        for t in compare_tests:
+            good, detail = evaluate_comparison(t["compare"], metrics)
+            judge(good, "comparison", t.get("name", "comparison"), detail)
+
+    # Some faults are invisible to both AXI and UART. A mirrored segment map
+    # reads back a perfectly correct result register while the display shows
+    # the wrong digits; a missing pipeline pragma shows up only as flicker.
+    # For those, the only instrument is a person looking at the board.
+    if confirm_tests:
+        hdr("visual confirmation")
+        if no_confirm or not sys.stdin.isatty():
+            for t in confirm_tests:
+                warn(f"skipped (not interactive): {t['confirm']}")
+                skip("visual", t.get("name", t["confirm"]), "not interactive")
+        else:
+            for t in confirm_tests:
+                name = t.get("name", t["confirm"])
+                try:
+                    answer = input(f"  {C.BOLD}?{C.RESET}     {t['confirm']} [y/n/s] ")
+                except EOFError:
+                    answer = "s"
+                answer = answer.strip().lower()[:1]
+                if answer == "s":
+                    warn(f"{name}  skipped")
+                    skip("visual", name, "skipped by the operator")
+                else:
+                    judge(answer == "y", "visual", name)
+
+    return passed, failed, metrics
+
+
+def evaluate_preflight(check: dict, rc: int, out: str) -> tuple[bool, str]:
+    """Judge one environment check from a command's status and output.
+
+    Preflight answers "is the board in the state these tests assume", which is
+    a different question from "does the design work". Keeping it a separate
+    phase means a wrong kernel or a missing accelerator is reported as a
+    broken environment rather than as a pile of failed measurements.
+    """
+    want_rc = int(check.get("exit_code", 0))
+    expect = check.get("expect")
+    reject = check.get("reject")
+
+    if expect is None and reject is None:
+        if rc != want_rc:
+            return False, f"exit {rc}, wanted {want_rc}" + (f": {out}" if out else "")
+        return True, out or f"exit {rc}"
+
+    if expect is not None and not re.search(expect, out):
+        return False, f"output does not match /{expect}/: {out or '(nothing)'}"
+    if reject is not None and re.search(reject, out):
+        return False, f"output matches forbidden /{reject}/: {out}"
+    # An explicit pattern matched, but a command that failed outright still
+    # cannot have proved anything about the environment.
+    if rc != want_rc:
+        return False, f"pattern matched but exit {rc}, wanted {want_rc}"
+    return True, out or "ok"
+
+
+RESOURCE_LIMITS = {
+    "lut_max": ("lut", "used", "max"), "lut_pct_max": ("lut", "pct", "max"),
+    "ff_max": ("ff", "used", "max"), "ff_pct_max": ("ff", "pct", "max"),
+    "bram_max": ("bram", "used", "max"), "bram_pct_max": ("bram", "pct", "max"),
+    "dsp_max": ("dsp", "used", "max"), "dsp_pct_max": ("dsp", "pct", "max"),
+}
+
+
+def evaluate_resources(test: dict, rep: dict) -> list:
+    """Check one utilisation/timing rule. Returns [(passed, detail), ...].
+
+    A budget naming a resource the report does not contain fails: it almost
+    always means the reports were never generated, and silently skipping the
+    check would report a design as fitting when nothing was measured.
+    """
+    results = []
+    util = rep.get("utilization") or {}
+    timing = rep.get("timing") or {}
+
+    for key, limit in (test.get("utilization") or {}).items():
+        spec_ = RESOURCE_LIMITS.get(key)
+        if spec_ is None:
+            results.append((False, f"unknown utilization budget {key!r}"))
+            continue
+        resource, field, _ = spec_
+        row = util.get(resource)
+        if row is None:
+            results.append((False, f"no {resource.upper()} figure in the "
+                                   "implementation reports"))
+            continue
+        value = row[field]
+        unit = "%" if field == "pct" else ""
+        shown = f"{value:.2f}{unit}" if field == "pct" else f"{value}{unit}"
+        if value > float(limit):
+            results.append((False, f"{resource.upper()} {shown} exceeds "
+                                   f"budget {limit}{unit}"))
+        else:
+            results.append((True, f"{resource.upper()} {shown} within {limit}{unit}"))
+
+    for key, limit in (test.get("timing") or {}).items():
+        if key != "wns_min":
+            results.append((False, f"unknown timing budget {key!r}"))
+            continue
+        if "wns_ns" not in timing:
+            results.append((False, "no WNS figure in the implementation reports"))
+            continue
+        wns = timing["wns_ns"]
+        if wns < float(limit):
+            results.append((False, f"WNS {wns:+.3f} ns below {float(limit):+.3f} ns"))
+        else:
+            results.append((True, f"WNS {wns:+.3f} ns"))
+
+    return results or [(False, "no budgets given")]
+
+
+def evaluate_comparison(rule: dict, metrics: dict) -> tuple[bool, str]:
+    """Evaluate one `compare` rule against the captured metrics.
+
+    Returns (passed, detail). A rule naming a metric that was never captured
+    is a configuration error rather than a hardware result, and must fail
+    loudly -- treating it as "nothing to check, therefore fine" is how a
+    testbench ends up reporting green while measuring nothing.
+    """
+    a, b = rule.get("metric"), rule.get("over")
+    missing = [k for k in (a, b) if k not in metrics]
+    if missing:
+        have = ", ".join(sorted(metrics)) or "(none)"
+        return False, ("no such metric: "
+                       + ", ".join(str(m) for m in missing)
+                       + f"; captured: {have}")
+    if metrics[b] == 0:
+        return False, f"{b} is zero, ratio undefined"
+    ratio = metrics[a] / metrics[b]
+    detail = f"{a}/{b} = {ratio:.2f}x  ({metrics[a]:g} vs {metrics[b]:g})"
+    lo, hi = rule.get("min_ratio"), rule.get("max_ratio")
+    if lo is not None and ratio < float(lo):
+        return False, f"{detail}, wanted at least {float(lo):.2f}x"
+    if hi is not None and ratio > float(hi):
+        return False, f"{detail}, wanted at most {float(hi):.2f}x"
+    return True, detail
+
+
 def remote_json(proc: subprocess.CompletedProcess) -> dict:
     for line in proc.stdout.decode(errors="replace").splitlines():
         if line.startswith(RESULT_MARKER):
@@ -275,6 +611,32 @@ class UartCapture:
     def text(self) -> str:
         return self.buf.decode("utf-8", errors="replace")
 
+    def write(self, data: str) -> None:
+        """Send to the board. Only meaningful on a console, not a log tap."""
+        if self._ser is None:
+            raise RuntimeError("UART is not open, cannot write")
+        self._ser.write(data.encode())
+        self._ser.flush()
+
+    def mark(self) -> int:
+        """Current end of the capture, for reading only what comes next."""
+        return len(self.buf)
+
+    def text_since(self, mark: int) -> str:
+        return bytes(self.buf[mark:]).decode("utf-8", errors="replace")
+
+    def expect(self, pattern: str, timeout: float, since: int = 0):
+        """Wait for `pattern` in output produced after byte offset `since`."""
+        rx = re.compile(pattern)
+        deadline = time.time() + timeout
+        while True:
+            m = rx.search(self.text_since(since))
+            if m:
+                return m
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.05)
+
     def wait_for(self, pattern: str, timeout: float) -> bool:
         rx = re.compile(pattern)
         deadline = time.time() + timeout
@@ -283,6 +645,25 @@ class UartCapture:
                 return True
             time.sleep(0.1)
         return False
+
+    def extract(self, pattern: str, timeout: float) -> str | None:
+        """Wait for `pattern` and return its first capture group.
+
+        The LAST match wins. The capture buffer is never cleared, so a board
+        that printed the same measurement before this run -- a previous boot,
+        an earlier iteration -- would otherwise hand back a stale number that
+        looks perfectly plausible.
+        """
+        rx = re.compile(pattern)
+        deadline = time.time() + timeout
+        while True:
+            matches = list(rx.finditer(self.text()))
+            if matches:
+                m = matches[-1]
+                return m.group(1) if rx.groups else m.group(0)
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.1)
 
     def stop(self) -> None:
         self._stop.set()
@@ -293,6 +674,203 @@ class UartCapture:
                 self._ser.close()
             except Exception:
                 pass
+
+
+class ConsoleError(RuntimeError):
+    pass
+
+
+class UBootConsole:
+    """Catch u-boot before it hands off to Linux, and read the SD card.
+
+    This is the only way to inspect the card when Linux does not come up --
+    and "the card was written wrongly" is by far the most likely reason for
+    that, so the diagnostic has to work in exactly the case where the usual
+    route is unavailable. u-boot has no exit statuses, so commands are
+    delimited by the prompt reappearing.
+    """
+
+    # Xilinx u-boot prints "Zynq> "; mainline uses "=> " or "U-Boot> ".
+    PROMPT = r"(?:Zynq|U-Boot)?\s*=?>\s*$"
+
+    def __init__(self, uart: "UartCapture", prompt: str = ""):
+        self.uart = uart
+        self.prompt = prompt or self.PROMPT
+
+    def interrupt(self, timeout: float = 60.0) -> bool:
+        """Hold the autoboot countdown open. True if we got the prompt.
+
+        u-boot only offers a very short window, so the key has to be sent
+        repeatedly rather than once at the right moment.
+        """
+        deadline = time.time() + timeout
+        start = self.uart.mark()
+        while time.time() < deadline:
+            self.uart.write(" ")
+            if self.uart.expect(self.prompt, 0.4, since=start):
+                return True
+        return False
+
+    def command(self, cmd: str, timeout: float = 30.0) -> str:
+        start = self.uart.mark()
+        self.uart.write(cmd + "\n")
+        m = self.uart.expect(self.prompt, timeout, since=start)
+        if m is None:
+            raise ConsoleError(f"u-boot did not respond to: {cmd}")
+        out = self.uart.text_since(start)[:m.start()]
+        lines = out.splitlines()
+        if lines and cmd in lines[0]:
+            lines = lines[1:]                      # drop the echoed command
+        return "\n".join(lines).strip("\r\n")
+
+
+class LinuxConsole:
+    """Drive a Linux shell over the board's serial console.
+
+    This is the execution backend for designs the PL does not receive over
+    JTAG at all -- a Vitis acceleration flow boots Linux from SD and XRT
+    configures the PL from an xclbin at runtime, so there is no `fpga -file`
+    and no ps7_init to perform. What replaces them is: wait for the board to
+    boot, log in, run a command, read what it printed.
+
+    Exit status is carried by a sentinel echoed after the command rather than
+    inferred from the prompt reappearing. A shell prompt is not a reliable
+    end-of-command marker: it can be reprinted by job control, altered by the
+    command itself, or arrive inside the command's own output.
+    """
+
+    SENTINEL = "__FTRC__"
+
+    def __init__(self, uart: "UartCapture", prompt: str = r"[#$] $",
+                 login: str = "", password: str = ""):
+        self.uart = uart
+        self.prompt = prompt
+        self._login = login
+        self._password = password
+
+    def connect(self, timeout: float = 90.0) -> None:
+        """Get to a shell prompt, logging in if the board asks."""
+        deadline = time.time() + timeout
+        # Only ever look at output that arrived after the last thing we did.
+        # Searching the whole buffer would keep re-matching the login banner
+        # we already answered and loop until the deadline.
+        seen_from = self.uart.mark()
+        self.uart.write("\n")
+        while time.time() < deadline:
+            left = max(1.0, deadline - time.time())
+            m = self.uart.expect(f"(?:{self.prompt})|login: *$|[Pp]assword: *$",
+                                 min(5.0, left), since=seen_from)
+            if m is None:
+                seen_from = self.uart.mark()
+                self.uart.write("\n")     # nudge: an idle console says nothing
+                continue
+            token = m.group(0).rstrip()
+            seen_from = self.uart.mark()
+            if token.endswith("login:"):
+                if not self._login:
+                    raise ConsoleError(
+                        "the board is asking for a login but target.login is unset")
+                self.uart.write(self._login + "\n")
+            elif token.lower().endswith("password:"):
+                self.uart.write(self._password + "\n")
+            else:
+                # A prompt pattern can also match inside boot chatter, so prove
+                # it is a real shell before handing it to anyone.
+                try:
+                    if self.run("true", timeout=10)[0] == 0:
+                        return
+                except ConsoleError:
+                    pass
+                seen_from = self.uart.mark()
+            time.sleep(0.2)
+        raise ConsoleError(
+            f"no shell prompt within {timeout:g}s. Is the board booted, is the "
+            f"console on the right port, and does target.prompt match it?")
+
+    # Which digest the board can compute is discovered at runtime rather than
+    # assumed: these images vary, and a wrong guess would silently disable the
+    # integrity check on a transfer that has no other error detection.
+    HASHERS = (("sha256sum", hashlib.sha256), ("md5sum", hashlib.md5))
+
+    def hasher(self) -> tuple[str, object]:
+        if getattr(self, "_hasher", None) is None:
+            for cmd, fn in self.HASHERS:
+                if self.run(f"command -v {cmd} >/dev/null", timeout=15)[0] == 0:
+                    self._hasher = (cmd, fn)
+                    break
+            else:
+                raise ConsoleError(
+                    "the board has neither sha256sum nor md5sum, so a transfer "
+                    "could not be verified")
+        return self._hasher
+
+    def remote_digest(self, path: str) -> str | None:
+        cmd, _ = self.hasher()
+        rc, out = self.run(f"{cmd} {shlex.quote(path)} 2>/dev/null", timeout=120)
+        if rc != 0 or not out.strip():
+            return None
+        return out.split()[0].strip()
+
+    def put_file(self, local: str, remote: str, chunk: int = 4096,
+                 timeout: float = 900.0) -> str:
+        """Copy a local file to the board over the console.
+
+        Base64 in acknowledged chunks. The console has no flow control, so
+        streaming megabytes blind overruns the UART FIFO and loses bytes with
+        no indication; waiting for each chunk's exit status is what makes the
+        transfer survivable. Returns "unchanged", or "sent".
+        """
+        cmd, fn = self.hasher()
+        digest = fn(open(local, "rb").read()).hexdigest()
+        if self.remote_digest(remote) == digest:
+            return "unchanged"
+
+        payload = base64.b64encode(open(local, "rb").read()).decode()
+        tmp = remote + ".b64"
+        q_tmp, q_remote = shlex.quote(tmp), shlex.quote(remote)
+        rc, out = self.run(f"mkdir -p {shlex.quote(os.path.dirname(remote) or '/')}"
+                           f" && : > {q_tmp}", timeout=30)
+        if rc != 0:
+            raise ConsoleError(f"cannot create {tmp} on the board: {out}")
+
+        deadline = time.time() + timeout
+        for i in range(0, len(payload), chunk):
+            if time.time() > deadline:
+                raise ConsoleError(f"transfer of {local} timed out")
+            # printf, not a heredoc: `run` appends the exit-status echo to the
+            # same line, which would land on the heredoc terminator and stop
+            # it terminating. Base64 is alphanumerics plus +/= so it is safe
+            # inside single quotes with no escaping.
+            piece = payload[i:i + chunk]
+            rc, out = self.run(f"printf '%s' '{piece}' >> {q_tmp}", timeout=120)
+            if rc != 0:
+                raise ConsoleError(f"chunk at byte {i} rejected: {out}")
+
+        rc, out = self.run(f"base64 -d {q_tmp} > {q_remote} && rm -f {q_tmp}",
+                           timeout=300)
+        if rc != 0:
+            raise ConsoleError(f"decoding {tmp} failed: {out}")
+        got = self.remote_digest(remote)
+        if got != digest:
+            raise ConsoleError(
+                f"{remote} is corrupt after transfer: {cmd} says {got}, "
+                f"expected {digest}")
+        return "sent"
+
+    def run(self, cmd: str, timeout: float = 60.0) -> tuple[int, str]:
+        """Run `cmd`, returning (exit status, output with the echo stripped)."""
+        start = self.uart.mark()
+        self.uart.write(f"{cmd}; echo {self.SENTINEL}$?\n")
+        m = self.uart.expect(rf"{self.SENTINEL}(\d+)", timeout, since=start)
+        if m is None:
+            raise ConsoleError(f"no response in {timeout:g}s to: {cmd}")
+        out = self.uart.text_since(start)[:m.start()]
+        # The console echoes what we typed; drop that first line so callers
+        # see the command's output and nothing else.
+        lines = out.splitlines()
+        if lines and self.SENTINEL in lines[0]:
+            lines = lines[1:]
+        return int(m.group(1)), "\n".join(lines).strip("\r\n")
 
 
 # ------------------------------------------------------------------- run logs
@@ -308,8 +886,16 @@ class RunLog:
         base = os.path.expanduser(base)
         name = os.path.basename(str(project).rstrip("/")) or "run"
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.dir = os.path.join(base, f"{stamp}-{name}")
-        os.makedirs(self.dir, exist_ok=True)
+        os.makedirs(base, exist_ok=True)
+        # Two runs of one project in the same second must not share a directory, or one run's result.json and logs end up describing the other. os.mkdir fails instead of reusing a directory, so the first free suffix is claimed atomically.
+        n = 1
+        while True:
+            self.dir = os.path.join(base, f"{stamp}-{name}" + (f"-{n}" if n > 1 else ""))
+            try:
+                os.mkdir(self.dir)
+                break
+            except FileExistsError:
+                n += 1
         link = os.path.join(base, "latest")
         try:
             if os.path.islink(link) or os.path.exists(link):
@@ -317,16 +903,18 @@ class RunLog:
             os.symlink(self.dir, link)
         except OSError:
             pass
-        self._prune(base, keep)
+        self._prune(base, keep, os.path.basename(self.dir))
 
     @staticmethod
-    def _prune(base: str, keep: int) -> None:
+    def _prune(base: str, keep: int, current: str) -> None:
+        # Names sort by start time only to the second, so the run just created can sort before an older one. It is never a candidate: it always takes one of the `keep` slots, and keep <= 0 leaves only it.
         try:
             runs = sorted(d for d in os.listdir(base)
-                          if os.path.isdir(os.path.join(base, d)) and d[0].isdigit())
+                          if os.path.isdir(os.path.join(base, d)) and d[0].isdigit()
+                          and d != current)
         except OSError:
             return
-        for old in runs[:max(0, len(runs) - keep)]:
+        for old in runs[:max(0, len(runs) - max(keep - 1, 0))]:
             shutil.rmtree(os.path.join(base, old), ignore_errors=True)
 
     def path(self, name: str) -> str:
@@ -341,6 +929,108 @@ class RunLog:
     def write_json(self, name: str, obj) -> None:
         with open(self.path(name), "w") as fh:
             json.dump(obj, fh, indent=2, default=str)
+
+
+RESULT_SCHEMA = 1
+
+
+class RunResult:
+    """result.json: the outcome this process decided for one run directory, as defined in docs/run-result.md.
+
+    run.json is written as soon as the remote side answers, before the local UART and visual checks and before the final count, so it cannot say whether a run passed. This record is replaced at stage boundaries and once more when the command returns, so an interrupted run leaves its last known state behind. It stores decisions the engine already made and never derives one of its own."""
+
+    def __init__(self, operation: str):
+        self.runlog: RunLog | None = None
+        self.done = False
+        self.warned = False
+        self.checks: list = []
+        self.doc = {"schema_version": RESULT_SCHEMA, "operation": operation,
+                    "run_id": None, "lifecycle": "running",
+                    "verdict": "unavailable", "exit_code": None,
+                    "counts": None, "stages": [], "checks": self.checks,
+                    "artifacts": []}
+
+    def attach(self, runlog: RunLog) -> None:
+        self.runlog = runlog
+        self.doc["run_id"] = os.path.basename(runlog.dir)
+        self.save()
+
+    def stage(self, stage_id: str, status: str, detail: str = "") -> None:
+        self.doc["stages"].append({"id": stage_id, "status": status,
+                                   "detail": detail})
+        self.save()
+
+    def verdict(self, passed: int, failed: int) -> None:
+        """Record the PASS/FAIL the caller is about to print, with its counters."""
+        self.done = True
+        self.doc["verdict"] = "fail" if failed else "pass"
+        self.doc["counts"] = {"passed": passed, "failed": failed}
+
+    def finish(self, exit_code: int | None, reason: str | None = None,
+               error: str | None = None) -> None:
+        if not self.runlog:
+            return          # returned before a run directory existed
+        self.doc["exit_code"] = exit_code
+        if self.done:
+            self.doc["lifecycle"] = "completed"
+        else:
+            self.doc["lifecycle"] = "aborted"
+            self.doc["abort_reason"] = reason or (
+                "interrupted" if exit_code == 130 else "early_exit")
+        if error:
+            self.doc["error"] = error
+        try:
+            self.doc["artifacts"] = sorted(
+                n for n in os.listdir(self.runlog.dir)
+                if n != "result.json" and not n.startswith(".")
+                and os.path.isfile(self.runlog.path(n)))
+        except OSError:
+            pass
+        self.save()
+
+    def save(self) -> None:
+        """Replace result.json atomically; a failure is reported, never raised.
+
+        A recording problem must not turn into a different exit status or hide the error the run is already reporting, so it is printed once and the previous record stays in place."""
+        if not self.runlog:
+            return
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".result.json.", dir=self.runlog.dir)
+            with os.fdopen(fd, "w") as fh:
+                json.dump(self.doc, fh, indent=2)
+            os.replace(tmp, self.runlog.path("result.json"))
+        except Exception as exc:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            if not self.warned:
+                self.warned = True
+                try:
+                    warn(f"result.json not updated: {exc}")
+                except Exception:
+                    pass        # e.g. a closed stdout; never mask the run's own error
+
+
+def recorded(operation: str):
+    """Give a command a RunResult and record how it ended, whichever way it ended."""
+    def wrap(cmd):
+        def run(args, cfg, cfg_path) -> int:
+            res = RunResult(operation)
+            try:
+                rc = cmd(args, cfg, cfg_path, res)
+            except KeyboardInterrupt:
+                res.finish(130)        # main() turns this into exit 130
+                raise
+            except BaseException as exc:
+                res.finish(None, "exception", f"{type(exc).__name__}: {exc}")
+                raise
+            res.finish(rc)
+            return rc
+        return run
+    return wrap
 
 
 # --------------------------------------------------------------------- building
@@ -708,6 +1398,35 @@ def _discover(ssh: "Ssh", cfg: dict, project: str) -> dict:
         f"{cfg['remote']['python']} ~/{REMOTE_AGENT_PATH} discover --project {rquote(project)}"))
 
 
+def _reports(ssh: "Ssh", cfg: dict, project: str) -> dict:
+    csynth = cfg.get("hls", {}).get("report", "")
+    setup = cfg["remote"].get("setup", "")
+    extra = f" --csynth {rquote(csynth)}" if csynth else ""
+    if setup:
+        extra += f" --setup {shlex.quote(setup)}"
+    return remote_json(ssh.run(
+        f"{cfg['remote']['python']} ~/{REMOTE_AGENT_PATH} reports "
+        f"--project {rquote(project)}{extra}", timeout=1200))
+
+
+def print_reports(rep: dict) -> None:
+    util, timing = rep.get("utilization") or {}, rep.get("timing") or {}
+    if not util and not timing:
+        return
+    hdr("resources")
+    for key, label in (("lut", "LUT"), ("ff", "FF"),
+                       ("bram", "BRAM"), ("dsp", "DSP")):
+        row = util.get(key)
+        if row:
+            info(f"{label:<5} {row['used']:>7} / {row['available']:<7} "
+                 f"{row['pct']:>6.2f}%")
+    if "wns_ns" in timing:
+        slack = timing["wns_ns"]
+        (ok if slack >= 0 else bad)(
+            f"WNS {slack:+.3f} ns"
+            + ("" if slack >= 0 else "  -- timing did NOT close"))
+
+
 def _needs_build(manifest: dict) -> list:
     reasons = []
     if not manifest.get("ok"):
@@ -721,13 +1440,15 @@ def _needs_build(manifest: dict) -> list:
     return reasons
 
 
-def cmd_build(args, cfg, _cfg_path) -> int:
+@recorded("build")
+def cmd_build(args, cfg, _cfg_path, res) -> int:
     host = args.host or cfg["remote"]["host"]
     project = args.project or cfg["remote"]["project"]
     if not project:
         bad("no project directory: pass one or set remote.project in the config")
         return 2
     runlog = RunLog(cfg["log"]["dir"], project, int(cfg["log"]["keep"]))
+    res.attach(runlog)
     info(f"logs: {runlog.dir}")
 
     ssh = Ssh(host)
@@ -737,22 +1458,256 @@ def cmd_build(args, cfg, _cfg_path) -> int:
         hdr("build")
         okay = do_build(ssh, cfg, project, runlog,
                         force=args.force, verbose=args.verbose)
+        res.stage("build", "ok" if okay else "failed")
         if okay:
             manifest = _discover(ssh, cfg, project)
             if manifest.get("ok"):
                 print_manifest(manifest)
                 runlog.write_json("manifest.json", manifest)
+            res.stage("discovery", "ok" if manifest.get("ok") else "failed",
+                      "" if manifest.get("ok") else str(manifest.get("error", "")))
+        # A build has no hardware verdict; reaching here is its completion.
+        res.done = True
         return 0 if okay else 1
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
         bad(str(exc))
+        res.doc["error"] = str(exc)
         return 2
     finally:
         ssh.close()
 
 
-def cmd_run(args, cfg, _cfg_path) -> int:
+def run_linux(args, cfg, runlog, spec, res) -> int:
+    """Execute on a board that boots Linux and configures its own fabric.
+
+    Nothing here touches JTAG: by the time this runs the PL has already been
+    configured by u-boot or by XRT from an xclbin. The console is the whole
+    interface -- check the environment, deliver the artifacts, run, read.
+    """
+    port = args.port or cfg["uart"]["port"] or UartCapture.autodetect()
+    if not port:
+        bad("no serial console found. Is the board plugged in and powered?")
+        res.stage("console", "failed", "no serial console found")
+        return 2
+
+    t = cfg["target"]
+    hdr(f"console: {port} @ {cfg['uart']['baud']}")
+    uart = UartCapture(port, int(cfg["uart"]["baud"]))
+    try:
+        uart.start()
+    except Exception as exc:
+        bad(f"cannot open {port}: {exc}")
+        res.stage("console", "failed", f"cannot open {port}: {exc}")
+        return 2
+
+    passed = failed = 0
+    try:
+        # An interrupted boot -- `fpgatest sdcard` causes exactly this -- leaves
+        # the board in u-boot, where it will sit forever. Nudge it into Linux
+        # rather than waiting out the boot timeout for a prompt that is never
+        # coming.
+        boot = UBootConsole(uart, t.get("uboot_prompt", ""))
+        start = uart.mark()
+        uart.write("\n")
+        if uart.expect(boot.prompt, 1.5, since=start):
+            info("board is sitting in u-boot; continuing the boot")
+            uart.write("boot\n")
+
+        con = LinuxConsole(uart, t["prompt"], t.get("login", ""),
+                           t.get("password", ""))
+        try:
+            con.connect(timeout=float(t.get("boot_timeout_s", 120)))
+        except ConsoleError as exc:
+            bad(str(exc))
+            res.stage("console", "failed", str(exc))
+            return 2
+        ok("shell is up")
+        res.stage("console", "ok", port)
+
+        # --- prepare -------------------------------------------------------
+        # Setup acts, preflight verifies, tests measure. Keeping the acting
+        # separate means a check can never quietly "fix" what it is supposed
+        # to be reporting on. Setup commands must be idempotent: a run is
+        # allowed to start from an already-prepared board.
+        if cfg.get("setup"):
+            hdr("setup")
+            for step in cfg["setup"]:
+                name = step.get("name", step.get("command", "step"))
+                try:
+                    rc, out = con.run(step["command"],
+                                      timeout=float(step.get("timeout_s", 60)))
+                except ConsoleError as exc:
+                    bad(f"{name}  {exc}")
+                    res.stage("setup", "failed", f"{name}: {exc}")
+                    return 2
+                if rc != 0 and not step.get("ignore_errors"):
+                    bad(f"{name}  exit {rc}" + (f": {out}" if out else ""))
+                    res.stage("setup", "failed", f"{name}: exit {rc}")
+                    return 2
+                ok(f"{name}{('  ' + out) if out else ''}")
+            res.stage("setup", "ok")
+
+        # --- environment, before anything is measured ----------------------
+        if cfg.get("preflight"):
+            hdr("preflight")
+            for check in cfg["preflight"]:
+                name = check.get("name", check.get("command", "check"))
+                try:
+                    rc, out = con.run(check["command"],
+                                      timeout=float(check.get("timeout_s", 60)))
+                except ConsoleError as exc:
+                    bad(f"{name}  {exc}")
+                    failed += 1
+                    res.checks.append({"source": "preflight", "name": name,
+                                       "status": "fail", "detail": str(exc)})
+                    continue
+                good, detail = evaluate_preflight(check, rc, out)
+                (ok if good else bad)(f"{name}  {detail}")
+                passed += good
+                failed += not good
+                res.checks.append({"source": "preflight", "name": name,
+                                   "status": "pass" if good else "fail",
+                                   "detail": detail})
+            if failed:
+                bad("environment is not as the tests assume; refusing to measure")
+                info("a failed measurement here would say nothing about the design")
+                res.stage("preflight", "failed",
+                          "environment is not as the tests assume; refusing to measure")
+                return 3
+            res.stage("preflight", "ok")
+
+        # --- deliver ---------------------------------------------------------
+        if cfg.get("deploy"):
+            hdr("deploy")
+            for item in cfg["deploy"]:
+                local, remote = item.get("local"), item.get("remote")
+                if not local or not remote:
+                    bad(f"deploy entry needs both local and remote: {item}")
+                    res.stage("deploy", "failed", f"entry needs both local and remote: {item}")
+                    return 2
+                local = os.path.expanduser(local)
+                if not os.path.isfile(local):
+                    bad(f"{local} does not exist on this machine")
+                    res.stage("deploy", "failed", f"{local} does not exist on this machine")
+                    return 2
+                try:
+                    what = con.put_file(local, remote,
+                                        timeout=float(item.get("timeout_s", 1800)))
+                except ConsoleError as exc:
+                    bad(f"{os.path.basename(remote)}  {exc}")
+                    res.stage("deploy", "failed", f"{os.path.basename(remote)}: {exc}")
+                    return 2
+                size = os.path.getsize(local)
+                ok(f"{remote}  {what}  ({size / 1024:.0f} KiB)")
+                if item.get("chmod"):
+                    con.run(f"chmod {item['chmod']} {shlex.quote(remote)}")
+            res.stage("deploy", "ok")
+
+        # --- run -------------------------------------------------------------
+        command = args.command or t.get("command", "")
+        if command:
+            hdr("run")
+            info(command)
+            try:
+                rc, out = con.run(command,
+                                  timeout=float(t.get("run_timeout_s", 300)))
+            except ConsoleError as exc:
+                bad(str(exc))
+                res.stage("command", "failed", str(exc))
+                return 2
+            for line in out.splitlines():
+                print(f"  {C.DIM}{line}{C.RESET}")
+            (ok if rc == 0 else bad)(f"exit {rc}")
+            passed += rc == 0
+            failed += rc != 0
+            res.checks.append({"source": "command", "name": command,
+                               "status": "pass" if rc == 0 else "fail",
+                               "detail": f"exit {rc}"})
+
+        p, f, metrics = evaluate_tests(
+            spec["tests"], uart, {}, settle_s=0.0, no_confirm=args.no_confirm,
+            checks=res.checks)
+        passed += p
+        failed += f
+        if metrics:
+            runlog.write("metrics.json",
+                         json.dumps(metrics, indent=2, sort_keys=True))
+    finally:
+        runlog.write("uart.log", uart.text())
+        uart.stop()
+
+    print()
+    print(f"{C.DIM}logs: {runlog.dir}{C.RESET}")
+    verdict = f"{passed} passed, {failed} failed"
+    print(f"{C.GREEN}PASS{C.RESET}  {verdict}" if not failed
+          else f"{C.RED}FAIL{C.RESET}  {verdict}")
+    res.verdict(passed, failed)
+    return 1 if failed else 0
+
+
+def cmd_sdcard(args, cfg, _cfg_path) -> int:
+    """Read the SD card through the board, whichever state it comes up in."""
+    port = args.port or cfg["uart"]["port"] or UartCapture.autodetect()
+    if not port:
+        bad("no serial port found. Is the board plugged in and powered?")
+        info("expected an FTDI channel B device such as /dev/cu.usbserial-*B")
+        return 2
+
+    hdr(f"console: {port} @ {cfg['uart']['baud']}")
+    uart = UartCapture(port, int(cfg["uart"]["baud"]))
+    try:
+        uart.start()
+    except Exception as exc:
+        bad(f"cannot open {port}: {exc}")
+        return 2
+
+    try:
+        info("power-cycle or reset the board now if it is already booted")
+        boot = UBootConsole(uart, cfg["target"].get("uboot_prompt", ""))
+        if boot.interrupt(timeout=float(args.wait)):
+            ok("caught u-boot before hand-off")
+            for label, cmd in (("FAT boot partition", "fatls mmc 0:1 /"),
+                               ("ext4 root partition", "ext4ls mmc 0:2 /")):
+                hdr(label)
+                try:
+                    out = boot.command(cmd)
+                except ConsoleError as exc:
+                    bad(str(exc))
+                    continue
+                for line in out.splitlines():
+                    info(line)
+            return 0
+
+        # No u-boot prompt: either it already booted, or nothing is running.
+        info("no u-boot prompt; trying the Linux console")
+        con = LinuxConsole(uart, cfg["target"]["prompt"],
+                           cfg["target"].get("login", ""),
+                           cfg["target"].get("password", ""))
+        try:
+            con.connect(timeout=float(args.wait))
+        except ConsoleError as exc:
+            bad(str(exc))
+            info("nothing answered on the console. Either the card does not "
+                 "boot at all, or the baud/port is wrong -- the guide uses "
+                 "115200 on FTDI channel B.")
+            return 1
+        ok("Linux console is up")
+        for label, cmd in (("boot partition", "ls -l /boot"),
+                           ("kernel", "uname -a"),
+                           ("accelerator", "ls -l /boot/*.xclbin 2>/dev/null")):
+            hdr(label)
+            rc, out = con.run(cmd)
+            for line in (out or "(nothing)").splitlines():
+                (info if rc == 0 else warn)(line)
+        return 0
+    finally:
+        uart.stop()
+
+
+@recorded("run")
+def cmd_run(args, cfg, _cfg_path, res) -> int:
     import xvcd
 
     host = args.host or cfg["remote"]["host"]
@@ -762,6 +1717,7 @@ def cmd_run(args, cfg, _cfg_path) -> int:
         return 2
 
     runlog = RunLog(cfg["log"]["dir"], project, int(cfg["log"]["keep"]))
+    res.attach(runlog)
     info(f"logs: {runlog.dir}")
 
     spec = {
@@ -776,11 +1732,22 @@ def cmd_run(args, cfg, _cfg_path) -> int:
     if args.only and not spec["tests"]:
         bad(f"--only {args.only!r} matched no test in {_cfg_path or 'the config'}")
         for t in cfg["tests"]:
+            if t.get("banner") and not t.get("name"):
+                continue          # a heading, not something to select
             info(f"available: {t.get('name', '(unnamed)')!r}")
+        res.doc["error"] = f"--only {args.only!r} matched no test"
         return 2
+    # Only the two that gate setup decisions are needed here; evaluate_tests
+    # works the rest out for itself.
     uart_tests = [t for t in spec["tests"]
-                  if t.get("uart_expect") or t.get("uart_reject")]
+                  if t.get("uart_expect") or t.get("uart_reject")
+                  or t.get("uart_extract")]
     confirm_tests = [t for t in spec["tests"] if t.get("confirm")]
+
+    # A board that configures its own fabric needs none of what follows: no
+    # cable, no XVC tunnel, no xsdb. The console is the entire interface.
+    if cfg["target"]["kind"] == "linux":
+        return run_linux(args, cfg, runlog, spec, res)
 
     # --- local cable, before anything slow happens ---------------------------
     hdr("local cable")
@@ -791,13 +1758,16 @@ def cmd_run(args, cfg, _cfg_path) -> int:
             float(cfg["cable"]["frequency_hz"]), int(cfg["cable"]["vector_bytes"]))
     except xvcd.CableError as exc:
         bad(str(exc))
+        res.stage("jtag_chain", "failed", str(exc))
         return 2
     ids = server.cable.scan_chain()
     for idcode in ids:
         ok(xvcd.describe_idcode(idcode))
     if not ids:
         bad("JTAG chain is empty; refusing to continue")
+        res.stage("jtag_chain", "failed", "JTAG chain is empty")
         return 2
+    res.stage("jtag_chain", "ok", f"{len(ids)} device(s)")
 
     uart = None
     if cfg["uart"]["enabled"] and not args.no_uart:
@@ -807,13 +1777,20 @@ def cmd_run(args, cfg, _cfg_path) -> int:
                 uart = UartCapture(port, int(cfg["uart"]["baud"]))
                 uart.start()
                 ok(f"UART capture on {port} @ {cfg['uart']['baud']}")
+                res.stage("uart_capture", "ok", port)
             except Exception as exc:
                 warn(f"UART capture unavailable ({exc})")
-        elif uart_tests:
-            warn("UART tests defined but no serial port found")
+                res.stage("uart_capture", "failed", str(exc))
+        else:
+            if uart_tests:
+                warn("UART tests defined but no serial port found")
+            res.stage("uart_capture", "failed", "no serial port found")
+    else:
+        res.stage("uart_capture", "skipped", "disabled")
 
     ssh = Ssh(host)
     result = None
+    build_reports: dict = {}
     try:
         hdr(f"remote: {host}")
         ssh.connect()
@@ -836,24 +1813,53 @@ def cmd_run(args, cfg, _cfg_path) -> int:
                 info(f"needs build: {reason}")
             if not do_build(ssh, cfg, project, runlog,
                             force=args.build, verbose=args.verbose):
+                res.stage("build", "failed")
                 return 4
+            res.stage("build", "ok")
             manifest = _discover(ssh, cfg, project)
             reasons = _needs_build(manifest)
         elif reasons and args.no_build:
             for reason in reasons:
                 warn(f"{reason} (building disabled)")
+            res.stage("build", "skipped", "needed; disabled by --no-build")
+        else:
+            res.stage("build", "skipped", "needed; build.enabled is false"
+                      if reasons else "not needed")
 
         if not manifest.get("ok"):
             bad(manifest.get("error", "discovery failed"))
+            res.stage("discovery", "failed",
+                      str(manifest.get("error", "discovery failed")))
             return 2
+        res.stage("discovery", "ok")
         print_manifest(manifest)
         runlog.write_json("manifest.json", manifest)
+
+        # Resource usage and timing are build facts, not board facts, so they
+        # come from the implementation reports. Cheap enough to always fetch,
+        # and worth having in every run log next to the numbers measured on
+        # hardware -- "it got faster" and "it got bigger" belong side by side.
+        try:
+            build_reports = _reports(ssh, cfg, project)
+        except Exception as exc:
+            build_reports = {"ok": False, "error": str(exc)}
+        if build_reports.get("ok"):
+            runlog.write_json("reports.json", build_reports)
+            print_reports(build_reports)
+        for w in build_reports.get("warnings", []):
+            warn(w)
+        # Resolve `hls = "<module>"` into notes now, so the figures ride along
+        # with each test and print next to its result rather than in a lump.
+        spec["tests"] = annotate_hls(spec["tests"], build_reports)
 
         if reasons and not args.force:
             print()
             bad("refusing to program: " + "; ".join(reasons))
             info("let fpgatest build (drop --no-build), or pass --force")
+            res.stage("coherence", "failed", "refusing to program: " + "; ".join(reasons))
             return 3
+        res.stage("coherence", "failed" if reasons else "ok",
+                  ("continued with --force: " + "; ".join(reasons)) if reasons else "")
 
         # --- mode ----------------------------------------------------------
         mode = args.mode or cfg["run"].get("mode", "auto")
@@ -878,6 +1884,9 @@ def cmd_run(args, cfg, _cfg_path) -> int:
         if mode == "pl-only" and any(t.get("ops") for t in spec["tests"]):
             warn("pl-only skips ps7_init, so register tests are dropped "
                  "(no FCLK, no PS-PL access)")
+            res.checks.extend({"source": "register", "name": t.get("name", "register test"),
+                               "status": "skipped", "detail": "pl-only mode"}
+                              for t in spec["tests"] if t.get("ops"))
             spec["tests"] = [t for t in spec["tests"] if not t.get("ops")]
 
         hdr(f"program and test  ({mode})")
@@ -926,6 +1935,7 @@ def cmd_run(args, cfg, _cfg_path) -> int:
         return 130
     except Exception as exc:
         bad(str(exc))
+        res.doc["error"] = str(exc)
         return 2
     finally:
         ssh.close()
@@ -942,12 +1952,15 @@ def cmd_run(args, cfg, _cfg_path) -> int:
 
     if not result.get("ok"):
         bad(result.get("error", "remote run failed"))
+        res.stage("remote_execution", "failed",
+                  str(result.get("error", "remote run failed")))
         if result.get("hw_server_log"):
             print(result["hw_server_log"])
         server.shutdown()
         if uart:
             uart.stop()
         return 2
+    res.stage("remote_execution", "ok")
 
     # --- report ------------------------------------------------------------
     passed = failed = 0
@@ -958,12 +1971,19 @@ def cmd_run(args, cfg, _cfg_path) -> int:
     for ev in events:
         kind, name, status, detail = (ev["kind"], ev["name"],
                                       ev["status"], ev["detail"])
-        if kind == "testbegin":
+        if kind == "banner":
+            print(f"\n{C.BOLD}{name}{C.RESET}")
+        elif kind == "note":
+            print(f"        {C.DIM}{name}{C.RESET}")
+        elif kind == "testbegin":
             print(f"  {C.DIM}--- {name}{C.RESET}")
         elif kind == "step":
             (ok if status == "ok" else bad)(
                 f"{name}" + (f"  {detail}" if status != "ok" else ""))
             failed += status != "ok"
+            res.doc["stages"].append({"id": f"remote.{name}",
+                                      "status": "ok" if status == "ok" else "failed",
+                                      "detail": "" if status == "ok" else detail})
         elif kind == "test":
             if status == "pass":
                 ok(f"{name}  {detail}")
@@ -971,10 +1991,14 @@ def cmd_run(args, cfg, _cfg_path) -> int:
             else:
                 bad(f"{name}  {detail}")
                 failed += 1
+            res.checks.append({"source": "register", "name": name,
+                               "status": "pass" if status == "pass" else "fail",
+                               "detail": detail})
 
     if not reached_end:
         bad("the xsdb script stopped before it finished")
         failed += 1
+        res.stage("remote_script", "failed", "the xsdb script stopped before it finished")
     if not programmed:
         bad("the bitstream was never loaded")
         st = server.cable.stats
@@ -1002,58 +2026,23 @@ def cmd_run(args, cfg, _cfg_path) -> int:
 
     # Asking someone to eyeball a board that was never programmed is worse than
     # useless: it invites a "no" that looks like a design bug.
+    eval_tests = spec["tests"]
     if confirm_tests and not programmed:
         warn("skipping visual checks: nothing was programmed")
-        confirm_tests = []
+        eval_tests = [t for t in eval_tests if not t.get("confirm")]
+        res.checks.extend({"source": "visual", "name": t.get("name", t["confirm"]),
+                           "status": "skipped", "detail": "nothing was programmed"}
+                          for t in confirm_tests)
 
-    if uart_tests and uart:
-        hdr("uart assertions")
-        time.sleep(float(cfg["uart"]["settle_s"]))
-        for t in uart_tests:
-            pattern = t.get("uart_expect") or t["uart_reject"]
-            name = t.get("name", pattern)
-            timeout = float(t.get("timeout_s", 10))
-            seen = uart.wait_for(pattern, timeout)
-            if t.get("uart_expect"):
-                if seen:
-                    ok(f"{name}  matched /{pattern}/")
-                    passed += 1
-                else:
-                    bad(f"{name}  never saw /{pattern}/ in {timeout:g}s")
-                    failed += 1
-            else:
-                if seen:
-                    bad(f"{name}  saw forbidden /{pattern}/")
-                    failed += 1
-                else:
-                    ok(f"{name}  /{pattern}/ absent")
-                    passed += 1
+    p, f, metrics = evaluate_tests(
+        eval_tests, uart, build_reports,
+        settle_s=float(cfg["uart"]["settle_s"]), no_confirm=args.no_confirm,
+        checks=res.checks)
+    passed += p
+    failed += f
 
-    # Some faults are invisible to both AXI and UART. A mirrored segment map
-    # reads back a perfectly correct result register while the display shows
-    # the wrong digits; a missing pipeline pragma shows up only as flicker.
-    # For those, the only instrument is a person looking at the board.
-    if confirm_tests:
-        hdr("visual confirmation")
-        if args.no_confirm or not sys.stdin.isatty():
-            for t in confirm_tests:
-                warn(f"skipped (not interactive): {t['confirm']}")
-        else:
-            for t in confirm_tests:
-                name = t.get("name", t["confirm"])
-                try:
-                    answer = input(f"  {C.BOLD}?{C.RESET}     {t['confirm']} [y/n/s] ")
-                except EOFError:
-                    answer = "s"
-                answer = answer.strip().lower()[:1]
-                if answer == "y":
-                    ok(name)
-                    passed += 1
-                elif answer == "s":
-                    warn(f"{name}  skipped")
-                else:
-                    bad(name)
-                    failed += 1
+    if metrics:
+        runlog.write("metrics.json", json.dumps(metrics, indent=2, sort_keys=True))
 
     if uart:
         text = uart.text()
@@ -1069,6 +2058,7 @@ def cmd_run(args, cfg, _cfg_path) -> int:
     print(f"{C.DIM}logs: {runlog.dir}{C.RESET}")
     verdict = f"{C.GREEN}PASS{C.RESET}" if not failed else f"{C.RED}FAIL{C.RESET}"
     print(f"{verdict}  {passed} passed, {failed} failed")
+    res.verdict(passed, failed)
     return 0 if not failed else 1
 
 
@@ -1086,6 +2076,13 @@ def main() -> int:
 
     s = sub.add_parser("scan", help="probe the JTAG chain and print IDCODEs")
     s.set_defaults(func=cmd_scan)
+
+    sd = sub.add_parser("sdcard",
+                        help="read the SD card through the board's console")
+    sd.add_argument("--port", help="serial console (default: autodetect)")
+    sd.add_argument("--wait", type=float, default=60,
+                    help="seconds to wait for u-boot or a Linux prompt")
+    sd.set_defaults(func=cmd_sdcard)
 
     b = sub.add_parser("build", help="build on the server if it is out of date")
     b.add_argument("project", nargs="?", help="remote project directory")
@@ -1114,6 +2111,8 @@ def main() -> int:
     r.add_argument("--no-confirm", action="store_true",
                    help="skip interactive visual checks")
     r.add_argument("--show-uart", action="store_true")
+    r.add_argument("--port", help="serial console (linux target; autodetect)")
+    r.add_argument("--command", help="override target.command (linux target)")
     r.add_argument("--emit-tcl", action="store_true",
                    help="print the generated xsdb script")
     r.add_argument("--force", action="store_true",

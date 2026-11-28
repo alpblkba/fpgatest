@@ -1,0 +1,9 @@
+{
+  "ok": true,
+  "bit": "/remote/synthetic/top.bit",
+  "bit_source": "impl_1",
+  "bit_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "xsa": "/remote/synthetic/top.xsa",
+  "elf": null,
+  "coherent": true
+}

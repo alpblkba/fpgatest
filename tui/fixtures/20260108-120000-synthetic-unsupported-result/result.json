@@ -1,0 +1,8 @@
+{
+  "schema_version": 2,
+  "operation": "run",
+  "run_id": "20260108-120000-synthetic-unsupported-result",
+  "lifecycle": "completed",
+  "verdict": "pass",
+  "exit_code": 0
+}
